@@ -91,6 +91,8 @@
       <div class="stat"><span class="k">已消费块</span><span class="v" id="consumed">–</span></div>
       <div class="stat"><span class="k">晚到丢弃</span><span class="v" id="lateDiscarded">–</span></div>
       <div class="stat"><span class="k">就绪即弃</span><span class="v" id="droppedReady">–</span></div>
+      <div class="stat"><span class="k">读盘失败次数</span><span class="v" id="readFailures">–</span></div>
+      <div class="stat"><span class="k">最近块错误</span><span class="v" id="lastError" style="max-width:260px;">–</span></div>
       <div class="stat"><span class="k">预读峰值占用</span><span class="v" id="maxOcc">–</span></div>
       <div class="row" style="margin-top:12px;">
         <button class="secondary" onclick="resetSession()">重置会话</button>
@@ -104,6 +106,7 @@
       <div class="stat"><span class="k">当前读点 pointer</span><span class="v" id="pointer">–</span></div>
       <div class="stat"><span class="k">镜像块数 / 大小</span><span class="v" id="imageInfo">–</span></div>
       <div class="stat"><span class="k">EOF</span><span class="v" id="eof">–</span></div>
+      <div class="stat"><span class="k">正在共用读盘的取块请求</span><span class="v" id="nextWaiters">–</span></div>
       <div class="stat"><span class="k">窗口占用 (在途+就绪 ≤ 2)</span><span class="v" id="activeCount">–</span></div>
       <div class="stat"><span class="k">已读好 ready</span><span class="v pill-row" id="readyBlocks"></span></div>
       <div class="stat"><span class="k">在途 in-flight</span><span class="v pill-row" id="flightBlocks"></span></div>
@@ -126,6 +129,32 @@
       </div>
       <p class="hint">武装后，下一笔预读块读会停在闸门处（ Demand 取块不受影响）；
         放行后该笔读完成，若已跳读出范围则结果被丢弃。</p>
+    </section>
+
+    <!-- 短读故障注入 / 重试演示 -->
+    <section class="card">
+      <h2>短读故障注入（重试 / 并发共用一次重读）</h2>
+      <div class="row">
+        <span id="faultBadge" class="badge muted">故障注入空闲</span>
+        <span class="hint" id="faultDetail"></span>
+      </div>
+      <div class="row">
+        <label>块号</label>
+        <input type="number" id="faultBlock" min="0" value="0" />
+        <label>失败次数</label>
+        <input type="number" id="faultTimes" min="0" max="100" value="1" style="width:80px;" />
+      </div>
+      <div class="row">
+        <button class="warn" onclick="armFault(false)">武装短读（接下来 N 次失败）</button>
+        <button class="warn" onclick="armFault(true)">武装并按住下次重读</button>
+        <button class="ok" onclick="releaseFault()">放行故障读</button>
+        <button class="secondary" onclick="clearFaults()">清除故障</button>
+      </div>
+      <p class="hint">演示路径：先武装块 0 失败 1 次 → 点“取一块”得到
+        <code>BLOCK_READ_FAILED</code>（读点仍为 0）；再“武装并按住下次重读”，
+        然后快速多次点击“取一块”——并发请求共用同一次重读；放行后若故障次数已耗尽则
+        全部按读点依次拿到块 0、1、2…，若仍有失败配额则整批报错且读点不动。
+        故障注入默认关闭，不影响正常 Compose 演示。</p>
     </section>
 
     <!-- 校验器操作 -->
@@ -175,8 +204,12 @@ async function api(path, opts) {
   let body = null;
   try { body = await resp.json(); } catch (e) { /* non-json */ }
   if (!resp.ok) {
-    const detail = body && body.detail ? (typeof body.detail === 'string' ? body.detail
-      : JSON.stringify(body.detail)) : resp.statusText;
+    const detail = body && body.detail ? body.detail : resp.statusText;
+    if (detail && typeof detail === 'object') {
+      const code = detail.code ? `[${detail.code}]` : '';
+      const block = detail.block != null ? ` 块=${detail.block}` : '';
+      throw new Error(`${code}${block} ${detail.message || JSON.stringify(detail)}`);
+    }
     throw new Error(detail);
   }
   return body;
@@ -203,10 +236,17 @@ async function refresh() {
     $('consumed').textContent = s.counters.consumed_blocks;
     $('lateDiscarded').textContent = s.counters.late_discarded_results;
     $('droppedReady').textContent = s.counters.dropped_ready_blocks;
+    $('readFailures').textContent = s.counters.read_failures ?? 0;
+    const le = s.last_read_error;
+    $('lastError').innerHTML = le
+      ? `<span class="badge bad">块 ${le.block}</span> ${escapeHtml(le.error_type)}`
+      : '<span class="hint">无</span>';
+    $('lastError').title = le ? le.message : '';
     $('maxOcc').textContent = `${s.prefetch.max_occupancy_observed} / ${s.prefetch.capacity}`;
     $('pointer').textContent = `${s.pointer} （下一块）`;
     $('imageInfo').textContent = `${s.block_count} 块 · ${(s.block_count*s.block_size/1024).toFixed(0)} KiB · ${s.image.source}`;
     $('eof').innerHTML = s.eof ? '<span class="badge bad">EOF</span>' : '<span class="badge ok">正常</span>';
+    $('nextWaiters').textContent = s.next_waiters ?? 0;
     $('activeCount').innerHTML = `${s.prefetch.active_count} / ${s.prefetch.capacity}`;
     $('readyBlocks').innerHTML = pills(s.prefetch.ready_blocks, 'ready');
     $('flightBlocks').innerHTML = pills(s.prefetch.in_flight_blocks, 'flight');
@@ -220,21 +260,52 @@ async function refresh() {
     else { badge.className = 'badge muted'; badge.textContent = '闸门空闲'; }
     $('gateDetail').textContent = g.hold_age_ms != null ? `已等待 ${g.hold_age_ms} ms` : '';
 
-    const rows = (s.read_log || []).map(r => `<tr>
+    const f = s.faults || {};
+    const fb = $('faultBadge');
+    if (f.held_block != null) {
+      fb.className = 'badge bad'; fb.textContent = `故障按住 块 ${f.held_block}`;
+    } else if (f.active) {
+      const rules = (f.rules || []).map(r => `块${r.block}(剩${r.fail_remaining}次${r.hold_armed ? '+按住' : ''})`).join('，');
+      fb.className = 'badge warn'; fb.textContent = `故障已武装：${rules}`;
+    } else {
+      fb.className = 'badge muted'; fb.textContent = '故障注入空闲';
+    }
+    $('faultDetail').textContent = f.held_block != null ? '并发取块正共用这次被按住的重读；点“放行故障读”。' : '';
+
+    const kindLabel = (k) => k === 'prefetch' ? '预读' : k === 'retry' ? '重试' : '按需';
+    const rows = (s.read_log || []).map(r => {
+      let statusCell = r.status;
+      if (r.status === 'error') {
+        statusCell = `<span class="badge bad" title="${escapeHtml(r.error || '')}">error</span>`;
+      } else if (r.status === 'done') {
+        statusCell = '<span class="badge ok">done</span>';
+      } else {
+        statusCell = `<span class="badge warn">issued</span>`;
+      }
+      if (r.hold_timeout) statusCell += ' <span class="hint">(超时放行)</span>';
+      const errLine = r.error ? `<div class="hint" style="color:var(--bad);white-space:normal;">${escapeHtml(r.error)}</div>` : '';
+      return `<tr>
       <td>${r.seq}</td><td>${r.block}</td>
-      <td>${r.kind === 'prefetch' ? '预读' : '按需'}</td>
-      <td>${r.status}${r.hold_timeout ? ' (超时放行)' : ''}</td>
+      <td>${kindLabel(r.kind)}</td>
+      <td>${statusCell}${errLine}</td>
       <td>${r.held ? '是' : '否'}</td>
-      <td>${r.duration_ms ?? '…'}</td></tr>`).join('');
+      <td>${r.duration_ms ?? '…'}</td></tr>`;
+    }).join('');
     $('logBody').innerHTML = rows || '<tr><td colspan="6" class="hint">暂无记录</td></tr>';
   } catch (e) { /* polling errors are non-fatal */ }
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => (
+    {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]
+  ));
 }
 
 async function nextBlock() {
   try {
     const r = await api('/v1/blocks/next', { method: 'POST' });
     lastBlock = r;
-    const srcCls = r.reused_prefetch ? 'ok' : 'bad';
+    const srcCls = r.reused_prefetch ? 'ok' : (r.served_from === 'retry' ? 'warn' : 'bad');
     $('blockOut').innerHTML = `<pre class="out">块索引: ${r.block_index}
 来源: <span class="badge ${srcCls}">${r.served_from}</span>  reused_prefetch=${r.reused_prefetch}
 读点: ${r.pointer_before} → ${r.pointer_after}
@@ -283,6 +354,41 @@ async function releasePrefetch() {
     toast(r.released ? `已放行块 ${r.released_block} 的预读` : '当前没有被暂停的预读');
     await refresh();
   } catch (e) { toast('放行失败: ' + e.message, true); }
+}
+
+async function armFault(hold) {
+  const block = parseInt($('faultBlock').value, 10);
+  const times = parseInt($('faultTimes').value, 10);
+  if (!Number.isInteger(block) || block < 0) { toast('请输入非负块号', true); return; }
+  if (!Number.isInteger(times) || times < 0) { toast('失败次数需为非负整数', true); return; }
+  try {
+    const r = await api('/v1/control/faults', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ block, fail_times: times, hold: !!hold }),
+    });
+    toast(hold
+      ? `已武装：块 ${block} 的下次重读将被按住（失败配额 ${times} 次）`
+      : `已武装短读：块 ${block} 的接下来 ${times} 次读将失败`, false);
+    await refresh();
+  } catch (e) { toast('武装故障失败: ' + e.message, true); }
+}
+
+async function releaseFault() {
+  try {
+    await api('/v1/control/faults/release', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}',
+    });
+    toast('已放行被按住的故障读');
+    await refresh();
+  } catch (e) { toast('放行故障读失败: ' + e.message, true); }
+}
+
+async function clearFaults() {
+  try {
+    await api('/v1/control/faults/clear', { method: 'POST' });
+    toast('故障注入已清除');
+    await refresh();
+  } catch (e) { toast('清除故障失败: ' + e.message, true); }
 }
 
 async function resetSession() {

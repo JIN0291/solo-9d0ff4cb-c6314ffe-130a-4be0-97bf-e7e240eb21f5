@@ -1,0 +1,76 @@
+=== E2E short-read retry verification against http://127.0.0.1:8000 ===
+  [PASS] GET /healthz 200 — {"status":"ok"}
+  image: backend=InstrumentedBackend source=file:/workspace/sample-images/sample-disk.img blocks=32
+  [PASS] service uses the sample disk image backend
+  [PASS] OpenAPI lists /v1/control/faults
+  [PASS] OpenAPI lists /v1/control/faults/release
+  [PASS] OpenAPI lists /v1/control/faults/clear
+  [PASS] GET /docs 200
+  [PASS] console mentions fault injection
+
+--- 场景 D1：短读失败 -> 明确错误+块号+读点不动 -> 恢复后直接重读 ---
+  [PASS] arm short-read fault on block 0
+  next while faulty: status=500 detail={'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}
+  [PASS] failed next returns HTTP 500 — 500
+  [PASS] error code BLOCK_READ_FAILED — {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}
+  [PASS] error carries block number 0 — {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}
+  [PASS] error is marked retriable
+  [PASS] error message mentions short read — block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)
+  [PASS] error detail reports pointer still 0 — {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}
+  after failure: pointer=0 read_failures=1 last_error={'block': 0, 'error_type': 'OSError', 'message': 'short read on block 0: simulated fault (failures remaining for block: 0)', 'ts': 1796171378.681}
+  [PASS] pointer stays at block 0 — pointer=0
+  [PASS] engine counted one read failure
+  [PASS] status last_read_error.block == 0
+  next after recovery: status=200 index=0 served_from=retry
+  [PASS] retry next returns 200 — {"block_index":0,"block_size":4096,"sha256":"cf74972c34ec5ba8ffd523538bb75f927fd2453c2c32618b0d214aa185d2f9d0","data_b64":"R1NCUEZJTUcwMQAAAAAAAAAAAAAAAAAAABAAAAAAAABBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ
+  [PASS] retry delivers block 0
+  [PASS] retry content encodes block 0
+  [PASS] recovery read is labelled retry — retry
+  [PASS] pointer advanced to 1 after successful retry
+  block-0 read log: [(2, 'retry', 'done', None), (1, 'demand', 'error', 'OSError: short read on block 0: simulated fault (failures remaining for block: 0)')]
+  [PASS] log records the failed short read
+  [PASS] log records exactly one successful retry
+
+--- 场景 D2：重读在途时 6 个取块请求共用一次读盘；成功后依次推进 ---
+  [PASS] setup: initial short read fails
+  [PASS] arm hold on block-0 retry
+  [PASS] the shared retry read is held in flight — {'available': True, 'active': True, 'held_block': 0, 'rules': [{'block': 0, 'fail_remaining': 0, 'hold_armed': False, 'held': True, 'hold_seq': 1}]}
+  while held, block-0 log: [(2, 'retry', 'issued'), (1, 'demand', 'error')]
+  [PASS] only two block-0 attempts exist (failed + one shared retry) — n=2
+  [PASS] the shared retry is exactly one 'retry' record
+  [PASS] status shows one in-flight retry read for block 0 — [{'block': 0, 'kind': 'retry', 'state': 'in_flight'}]
+  [PASS] all 6 batch requests are blocked on the shared retry — next_waiters=6
+  [PASS] release the held retry
+  batch HTTP statuses: [200, 200, 200, 200, 200, 200]
+  [PASS] all 6 concurrent requests succeed after shared retry — [200, 200, 200, 200, 200, 200]
+  batch delivered indices (sorted): [0, 1, 2, 3, 4, 5]
+  [PASS] concurrent batch advances 0..5 in pointer order, each once — [0, 1, 2, 3, 4, 5]
+  [PASS] block 0 served by the shared retry — retry
+  [PASS] later blocks 1..5 reused the successful prefetch window
+  [PASS] every delivered block has the correct encoded index
+  after batch: pointer=6 reads=9
+  [PASS] pointer advanced to 6 — pointer=6
+  per-block read counts: {0: 2, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1}
+  [PASS] block 0 read exactly twice (failed attempt + one shared retry) — counts={7: 1, 6: 1, 5: 1, 4: 1, 3: 1, 2: 1, 1: 1, 0: 2}
+  [PASS] blocks 1..7 each read exactly once (sliding window) — {7: 1, 6: 1, 5: 1, 4: 1, 3: 1, 2: 1, 1: 1, 0: 2}
+  [PASS] total disk reads == 9 — reads=9
+
+--- 场景 D3：共享重读再次失败 -> 整批报块失败、读点不动、不自动补读 ---
+  [PASS] setup attempt fails with block error
+  [PASS] second-batch retry held in flight
+  [PASS] before release: two block-0 attempts only — n=2
+  [PASS] all 5 batch requests are blocked on the shared retry — next_waiters=5
+  failing batch statuses: [500, 500, 500, 500, 500]
+  sample detail: {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}
+  [PASS] all 5 batch requests report HTTP 500 — [500, 500, 500, 500, 500]
+  [PASS] every batch error names block 0 — [{'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}, {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}, {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}, {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}, {'code': 'BLOCK_READ_FAILED', 'message': 'block 0 read failed: OSError: short read on block 0: simulated fault (failures remaining for block: 0)', 'block': 0, 'pointer': 0, 'retriable': True}]
+  [PASS] pointer still at block 0 after the failed batch — pointer=0
+  [PASS] no automatic third read after batch failure — n=2
+  [PASS] both block-0 attempts logged as errors
+  caller retry after failed batch: status=200 served_from=retry
+  [PASS] a later caller request recovers — {"block_index":0,"block_size":4096,"sha256":"cf74972c34ec5ba8ffd523538bb75f927fd2453c2c32618b0d214aa185d2f9d0","data_b64":"R1NCUEZJTUcwMQAAAAAAAAAAAAAAAAAAABAAAAAAAABBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ
+  [PASS] later request delivers block 0
+  [PASS] pointer now advances to 1
+  [PASS] one fresh retry read was issued by the new request — [('retry', 'done'), ('retry', 'error'), ('demand', 'error')]
+
+=== ALL 54 RETRY CHECKS PASSED ===

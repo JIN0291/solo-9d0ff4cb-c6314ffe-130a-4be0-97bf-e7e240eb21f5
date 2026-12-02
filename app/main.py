@@ -22,9 +22,15 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .blocks import build_backend
-from .engine import ImageEOFError, PrefetchEngine
+from .engine import BlockReadError, ImageEOFError, PrefetchEngine
 from .gate import GateBusyError
-from .schemas import PauseRequest, SeekRequest, WaitIdleRequest
+from .schemas import (
+    FaultArmRequest,
+    FaultReleaseRequest,
+    PauseRequest,
+    SeekRequest,
+    WaitIdleRequest,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -40,8 +46,15 @@ API_DESCRIPTION = """
   合计不超过 2 块；已预读/在途的块按块号合并，不重复读盘。
 - 跳读后保留仍落在新窗口 `[block, block+1]` 内的预读；范围外的结果
   晚到即丢弃。
+- 读盘遇到短读/介质错误时，`/v1/blocks/next` 返回结构化错误
+  （`code=BLOCK_READ_FAILED` 与 `block` 块号），**读点留在原块**；
+  下一次取块直接发起一次新的重读，失败的旧 future 不会被重放。
+  重读在途时到达的并发取块请求共用同一次读盘；重读再失败则整批
+  请求都报告该块失败，不自动重试，等调用方再次请求。
 - 内置样例后端带闸门：`POST /v1/control/pause` 暂停一笔预读，
   `POST /v1/control/release` 放行；`GET /v1/status` 查看实际读盘次数。
+- 另有故障注入控制面 `POST /v1/control/faults`（模拟短读/按住重读），
+  用于在 /docs 与控制台确定性复现“短读→恢复→并发共用一次重读”。
 """
 
 
@@ -58,11 +71,26 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
     app = FastAPI(
         title=API_TITLE,
         description=API_DESCRIPTION,
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
         docs_url="/docs",
         redoc_url="/redoc",
         openapi_url="/openapi.json",
+        openapi_tags=[
+            {"name": "meta", "description": "健康检查等元信息"},
+            {"name": "image", "description": "当前只读镜像信息"},
+            {"name": "engine", "description": "读点、两块预读窗口、计数与读盘日志"},
+            {"name": "verifier", "description": "校验器主流程：取块 / 跳读"},
+            {"name": "demo-control", "description": "样例闸门：暂停/放行一笔预读与同步工具"},
+            {
+                "name": "fault-demo",
+                "description": (
+                    "短读故障注入：模拟块读失败（可按住重读），用于在 /docs 复现"
+                    "“短读恢复、并发请求共用一次重读、整批失败”的重试语义。"
+                    "默认无规则、不影响正常读盘。"
+                ),
+            },
+        ],
     )
 
     if engine is None:
@@ -142,6 +170,8 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         snap["image"] = image_info(request.app.state.backend)
         gate = gate_of(request.app.state.backend)
         snap["gate"] = gate.status() if gate is not None else None
+        faults = getattr(request.app.state.backend, "faults", None)
+        snap["faults"] = faults.status() if faults is not None else None
         snap["read_log"] = request.app.state.backend.read_log(log_limit)
         return snap
 
@@ -173,6 +203,19 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
                     "message": "read pointer is at/after the last block",
                     "pointer": exc.pointer,
                     "block_count": exc.block_count,
+                },
+            ) from exc
+        except BlockReadError as exc:
+            # The pointer stays on the failed block; the client may simply
+            # call /v1/blocks/next again to trigger a fresh retry.
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "code": BlockReadError.code,
+                    "message": str(exc),
+                    "block": exc.block_index,
+                    "pointer": engine.snapshot()["pointer"],
+                    "retriable": BlockReadError.retriable,
                 },
             ) from exc
         return block_envelope(engine, result)
@@ -246,6 +289,74 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
             return {"available": False}
         return {"available": True, **gate.status()}
 
+    # ------------------------------------------------------------------
+    # Fault injection for the short-read / retry / coalescing demo
+    # ------------------------------------------------------------------
+
+    def faults_of(backend: Any):
+        return getattr(backend, "faults", None)
+
+    @app.get(
+        "/v1/control/faults",
+        tags=["fault-demo"],
+        summary="查看短读故障注入规则与被按住的重读",
+    )
+    def fault_status(request: Request) -> Dict[str, Any]:
+        faults = faults_of(request.app.state.backend)
+        if faults is None:
+            return {"available": False}
+        return {"available": True, **faults.status()}
+
+    @app.post(
+        "/v1/control/faults",
+        tags=["fault-demo"],
+        summary="武装短读故障：让指定块的接下来 N 次读失败（可同时按住下一次读）",
+    )
+    def arm_fault(request: Request, body: FaultArmRequest) -> Dict[str, Any]:
+        faults = faults_of(request.app.state.backend)
+        if faults is None:
+            raise HTTPException(status_code=501, detail="this backend has no fault injector")
+        state = faults.arm(
+            body.block,
+            fail_times=body.fail_times,
+            hold=body.hold,
+            hold_timeout=body.hold_timeout,
+        )
+        return {
+            "armed": True,
+            "note": (
+                f"块 {body.block} 的接下来 {body.fail_times} 次读将模拟短读失败"
+                + ("；下一次读会被按住，用 /v1/control/faults/release 放行。"
+                   if body.hold else "。")
+            ),
+            "faults": state,
+        }
+
+    @app.post(
+        "/v1/control/faults/release",
+        tags=["fault-demo"],
+        summary="放行被故障注入按住的块读（并取消尚未触发的按住）",
+    )
+    def release_fault(request: Request, body: Optional[FaultReleaseRequest] = None) -> Dict[str, Any]:
+        faults = faults_of(request.app.state.backend)
+        if faults is None:
+            raise HTTPException(status_code=501, detail="this backend has no fault injector")
+        block = body.block if body is not None else None
+        state = faults.release_hold(block)
+        return {"released": state.get("held_block") is None, "faults": state}
+
+    @app.post(
+        "/v1/control/faults/clear",
+        tags=["fault-demo"],
+        summary="清除全部故障注入规则并放行所有被按住的块读",
+    )
+    def clear_faults(request: Request) -> Dict[str, Any]:
+        faults = faults_of(request.app.state.backend)
+        if faults is None:
+            return {"cleared": False, "available": False}
+        state = faults.clear()
+        return {"cleared": True, "faults": state}
+
     @app.post("/v1/control/wait-idle", tags=["demo-control"], summary="等待预读在途结束")
     def wait_idle(request: Request, body: WaitIdleRequest = WaitIdleRequest()) -> Dict[str, Any]:
         engine = get_engine(request)
@@ -265,12 +376,16 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         gate = gate_of(backend)
         if gate is not None:
             gate.reset()  # release any paused read first
+        faults = faults_of(backend)
+        if faults is not None:
+            faults.clear()  # release any fault-held read and drop rules
         engine = get_engine(request)
         engine.reset()
         return {
             "reset": True,
             "disk_reads": backend.read_count(),
             "gate": gate.status() if gate is not None else None,
+            "faults": faults.status() if faults is not None else None,
             "status": engine.snapshot(),
         }
 

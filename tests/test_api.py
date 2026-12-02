@@ -16,13 +16,6 @@ from app.main import create_app
 from tests.helpers import ScriptedBackend, wait_until
 
 
-@pytest.fixture
-def client():
-    app = create_app()  # default built-in deterministic sample backend
-    with TestClient(app) as c:
-        yield c
-
-
 def test_docs_openapi_and_console(client):
     assert client.get("/healthz").json() == {"status": "ok"}
     docs = client.get("/docs")

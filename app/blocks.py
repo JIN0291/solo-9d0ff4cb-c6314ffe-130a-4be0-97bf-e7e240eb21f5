@@ -23,6 +23,7 @@ import struct
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional
 
@@ -31,6 +32,186 @@ from .gate import PrefetchGate
 BLOCK_SIZE = 4096
 _MAGIC = b"GSBPFIMG01"  # 10 bytes
 _HOLD_TIMEOUT_DEFAULT = 60.0
+
+
+@dataclass
+class FaultRule:
+    """Demo/test fault rule for one block.
+
+    ``fail_left`` counts read attempts that must fail with a simulated
+    short read.  ``hold_next`` makes the next read of the block block on
+    ``hold_event`` (used to keep a retry in flight while concurrent
+    ``next`` requests arrive and coalesce).
+    """
+
+    block: int
+    fail_left: int = 0
+    hold_next: bool = False
+    hold_timeout: float = 30.0
+    hold_active: bool = False
+    hold_seq: int = 0
+
+
+class FaultInjection:
+    """Deterministic short-read / stuck-read injection for demos and tests.
+
+    Completely inert until ``arm`` is called; the normal Compose demo and
+    the shipped E2E scenarios never arm a rule, so production reads are
+    unaffected.  It is the observable counterpart of the engine's
+    short-read retry semantics:
+
+    * ``arm(block, fail_times=n)`` makes the next ``n`` read attempts of
+      that block raise ``OSError("short read ...")``.
+    * ``arm(block, hold=True)`` blocks the next read of the block on an
+      internal event until :meth:`release_hold`; a failure token attached
+      to the same arm is consumed and raised only *after* the hold is
+      released, which makes "one shared retry then the whole batch fails"
+      deterministic.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rules: Dict[int, FaultRule] = {}
+        self._hold_events: Dict[int, threading.Event] = {}
+        self._entered_events: Dict[int, threading.Event] = {}
+        self._seq = 0
+
+    def arm(
+        self,
+        block: int,
+        *,
+        fail_times: int = 1,
+        hold: bool = False,
+        hold_timeout: float = 30.0,
+    ) -> Dict[str, Any]:
+        if block < 0:
+            raise ValueError("block must be >= 0")
+        if fail_times < 0:
+            raise ValueError("fail_times must be >= 0")
+        with self._lock:
+            rule = self._rules.get(block)
+            if rule is None:
+                rule = FaultRule(block=block)
+                self._rules[block] = rule
+            rule.fail_left += int(fail_times)
+            if hold:
+                rule.hold_next = True
+                rule.hold_timeout = max(0.0, float(hold_timeout))
+            return self.status_locked()
+
+    def release_hold(self, block: Optional[int] = None) -> Dict[str, Any]:
+        """Release held fault reads and cancel any pending one-shot hold."""
+        events: List[threading.Event] = []
+        with self._lock:
+            for index, rule in list(self._rules.items()):
+                if block is not None and index != block:
+                    continue
+                rule.hold_next = False
+                event = self._hold_events.pop(index, None)
+                self._entered_events.pop(index, None)
+                if event is not None:
+                    # Mark released synchronously; the blocked read thread
+                    # performs the same idempotent cleanup after waking.
+                    rule.hold_active = False
+                    events.append(event)
+            state = self.status_locked()
+        for event in events:
+            event.set()
+        return state
+
+    def clear(self) -> Dict[str, Any]:
+        """Remove all rules and release every held fault read."""
+        with self._lock:
+            events = list(self._hold_events.values())
+            self._rules.clear()
+            self._hold_events.clear()
+            self._entered_events.clear()
+            state = self.status_locked()
+        for event in events:
+            event.set()
+        return state
+
+    def wait_entered(self, block: int, timeout: float = 5.0) -> bool:
+        """Test/script helper: wait until a held read of ``block`` entered."""
+        with self._lock:
+            event = self._entered_events.get(block)
+        return event.wait(timeout) if event is not None else False
+
+    def before_read(self, index: int) -> Optional[str]:
+        """Hook invoked by the backend before touching the source.
+
+        Returns an error message when this attempt must fail with a
+        simulated short read (the backend raises ``OSError``), otherwise
+        ``None``.  May block on an armed hold.
+        """
+        hold_event: Optional[threading.Event] = None
+        entered: Optional[threading.Event] = None
+        hold_timeout = 30.0
+        with self._lock:
+            rule = self._rules.get(index)
+            if rule is not None and rule.hold_next and not rule.hold_active:
+                rule.hold_next = False
+                rule.hold_active = True
+                rule.hold_seq = self._seq + 1
+                self._seq += 1
+                hold_timeout = rule.hold_timeout
+                hold_event = threading.Event()
+                entered = threading.Event()
+                self._hold_events[index] = hold_event
+                self._entered_events[index] = entered
+
+        if hold_event is not None:
+            assert entered is not None
+            entered.set()
+            # Wait without holding the controller lock.  The safety timeout
+            # mirrors the gate's valve so a forgotten release cannot pin a
+            # block-read worker forever.
+            env_timeout = os.environ.get("FAULT_HOLD_TIMEOUT_SECONDS", "").strip()
+            timeout = float(env_timeout) if env_timeout else hold_timeout
+            hold_event.wait(timeout)
+            with self._lock:
+                rule = self._rules.get(index)
+                if rule is not None:
+                    rule.hold_active = False
+                self._hold_events.pop(index, None)
+                self._entered_events.pop(index, None)
+
+        with self._lock:
+            rule = self._rules.get(index)
+            if rule is not None and rule.fail_left > 0:
+                rule.fail_left -= 1
+                remaining = rule.fail_left
+                return (
+                    f"short read on block {index}: simulated fault "
+                    f"(failures remaining for block: {remaining})"
+                )
+        return None
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return self.status_locked()
+
+    def status_locked(self) -> Dict[str, Any]:
+        rules: List[Dict[str, Any]] = []
+        held_block: Optional[int] = None
+        for index, rule in sorted(self._rules.items()):
+            held = rule.hold_active and index in self._hold_events
+            if held and held_block is None:
+                held_block = index
+            rules.append(
+                {
+                    "block": index,
+                    "fail_remaining": rule.fail_left,
+                    "hold_armed": rule.hold_next,
+                    "held": held,
+                    "hold_seq": rule.hold_seq if held else None,
+                }
+            )
+        return {
+            "active": bool(rules),
+            "held_block": held_block,
+            "rules": rules,
+        }
 
 
 def block_pattern(index: int, block_size: int = BLOCK_SIZE) -> bytes:
@@ -111,7 +292,7 @@ class FileSource:
 
 
 class InstrumentedBackend:
-    """Counts and logs every block read and applies the prefetch gate."""
+    """Counts and logs every block read and applies gate/fault hooks."""
 
     def __init__(
         self,
@@ -119,9 +300,11 @@ class InstrumentedBackend:
         gate: Optional[PrefetchGate] = None,
         delay_ms: float = 0.0,
         log_max: int = 200,
+        faults: Optional[FaultInjection] = None,
     ) -> None:
         self.source = source
         self.gate = gate or PrefetchGate()
+        self.faults = faults or FaultInjection()
         self.delay_seconds = max(0.0, delay_ms) / 1000.0
         self.block_size = getattr(source, "block_size", BLOCK_SIZE)
         self.block_count = source.block_count
@@ -154,7 +337,12 @@ class InstrumentedBackend:
     # -- the actual block read ---------------------------------------
 
     def read_block(self, index: int, *, kind: str) -> bytes:
-        """Read one 4 KiB block.  ``kind`` is ``"prefetch"`` or ``"demand"``."""
+        """Read one 4 KiB block.
+
+        ``kind`` is ``"prefetch"``, ``"demand"`` or ``"retry"`` (a fresh
+        read issued by ``next`` after a failed attempt).  Every call is
+        counted and logged exactly once, including failed reads.
+        """
         with self._lock:
             self._read_count += 1
             self._seq += 1
@@ -166,29 +354,45 @@ class InstrumentedBackend:
                 "status": "issued",
                 "held": False,
                 "hold_timeout": False,
+                "error": None,
                 "duration_ms": None,
                 "ts": round(time.time(), 3),
             }
             self._log.append(record)
 
         started = time.perf_counter()
+        try:
+            hold = None
+            if kind == "prefetch":
+                hold = self.gate.before_prefetch_read(index)
+            if hold is not None:
+                record["held"] = True
+                timeout = float(
+                    os.environ.get(
+                        "GATE_HOLD_TIMEOUT_SECONDS", str(_HOLD_TIMEOUT_DEFAULT)
+                    )
+                )
+                if not hold.wait(timeout):
+                    # Safety valve so a forgotten pause cannot pin a worker forever.
+                    record["hold_timeout"] = True
 
-        hold = None
-        if kind == "prefetch":
-            hold = self.gate.before_prefetch_read(index)
-        if hold is not None:
-            record["held"] = True
-            timeout = float(
-                os.environ.get("GATE_HOLD_TIMEOUT_SECONDS", str(_HOLD_TIMEOUT_DEFAULT))
+            # Demo/test short-read injection (inert unless armed).  May
+            # block on a fault hold so concurrent retry callers coalesce.
+            fault_error = self.faults.before_read(index) if self.faults else None
+            if fault_error is not None:
+                raise OSError(fault_error)
+
+            if self.delay_seconds:
+                time.sleep(self.delay_seconds)
+
+            data = self.source.read_raw(index)
+        except Exception as exc:
+            record["status"] = "error"
+            record["error"] = f"{type(exc).__name__}: {exc}"
+            record["duration_ms"] = round(
+                (time.perf_counter() - started) * 1000.0, 3
             )
-            if not hold.wait(timeout):
-                # Safety valve so a forgotten pause cannot pin a worker forever.
-                record["hold_timeout"] = True
-
-        if self.delay_seconds:
-            time.sleep(self.delay_seconds)
-
-        data = self.source.read_raw(index)
+            raise
 
         record["status"] = "done"
         record["duration_ms"] = round((time.perf_counter() - started) * 1000.0, 3)

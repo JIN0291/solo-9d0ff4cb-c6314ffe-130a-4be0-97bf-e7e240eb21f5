@@ -30,7 +30,7 @@
   arm pause target=1: {'armed': True, 'target_block': 1, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None}
   [PASS] gate armed
   [PASS] block 0 consumed
-  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 2.8}
+  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 3.1}
   paused state: inflight=[1] ready=[2] reads=3
   [PASS] block 1 in flight
   [PASS] block 2 completed ready
@@ -40,12 +40,12 @@
   [PASS] no retention outside new window
   [PASS] new window prefetches started — {'pointer_before': 1, 'pointer_after': 16, 'retained_blocks': [], 'discarded_blocks': [1, 2], 'started_prefetch': [16, 17]}
   [PASS] old prefetch still paused before new fetch
-  next after jump -> index=16 served_from=prefetch-ready in 2.0 ms reads=6
+  next after jump -> index=16 served_from=prefetch-ready in 2.1 ms reads=6
   [PASS] new first block is 16
   [PASS] block 16 content correct
   [PASS] new first block reused/coalesced
   [PASS] served within 5s while old hold alive — 0.002s
-  [PASS] old prefetch still paused when new block returned — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 16.3}
+  [PASS] old prefetch still paused when new block returned — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 16.8}
   release: {'released': True, 'released_block': 1, 'gate': {'armed': False, 'target_block': None, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None, 'last_released_block': 1}}
   [PASS] release returned block 1
   [PASS] late result of block 1 discarded once

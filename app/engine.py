@@ -22,10 +22,32 @@ Semantics (from the task):
   range the new first block is served even while the old prefetch has
   not finished.
 
-The engine is thread-safe.  Pointer-mutating operations are serialized by
-``_op_lock`` (the verifier is sequential); the short-lived state lock
-``_lock`` protects the entry tables and counters and is never held while
-waiting on a backend read.
+Short-read / disk-failure semantics (the retry fix):
+
+* A backend read failure (short read, I/O error, ...) surfaces as
+  :class:`BlockReadError` carrying the block index.  The pointer is **not**
+  advanced and the failed coalesced entry is removed, so the next
+  ``next_block`` issues a fresh read for the same block instead of
+  replaying the cached exception.
+* The background scheduler never restarts a failed prefetch by itself:
+  the failed entry stays in the table as a poison marker until the
+  verifier explicitly fetches that block (``_schedule_locked`` skips
+  indices already present).  Retries are therefore driven only by
+  ``next_block`` calls.
+* While a retry read is in flight, every concurrent ``next_block`` call
+  for the same pointer waits on the same ``Entry`` future and thus shares
+  the single disk read.  If the shared read fails, the whole batch gets
+  ``BlockReadError`` for that block and no automatic retry is started;
+  the caller must issue a new request later.  If it succeeds, the waiting
+  callers linearize through the pointer one block at a time, so concurrent
+  fetches still advance in order and every block is delivered once.
+
+The engine is thread-safe.  Pointer transitions are linearized by the
+short-lived state lock ``_lock`` (RLock); it protects the entry tables
+and counters and is never held while waiting on a backend read.
+``_op_lock`` serializes ``seek`` / ``reset`` against each other;
+``next_block`` deliberately does not hold it across I/O so concurrent
+fetch requests can coalesce onto one in-flight read.
 """
 
 from __future__ import annotations
@@ -33,7 +55,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set
 
 from .blocks import BLOCK_SIZE
@@ -50,13 +72,47 @@ class ImageEOFError(RuntimeError):
         self.block_count = block_count
 
 
+class BlockReadError(RuntimeError):
+    """A backend read of the current block failed (e.g. a short read).
+
+    The read pointer stays at :attr:`block_index`; the failed entry has
+    been removed so the next ``next_block`` call performs a fresh retry.
+    All concurrent callers attached to the same coalesced read receive
+    the same error.  ``retriable`` is always true: the failure is treated
+    as a transient medium error and the caller decides when to retry.
+    """
+
+    code = "BLOCK_READ_FAILED"
+    retriable = True
+
+    def __init__(self, block_index: int, cause: Optional[BaseException] = None):
+        self.block_index = block_index
+        self.cause = cause
+        message = f"block {block_index} read failed"
+        if cause is not None:
+            message += f": {type(cause).__name__}: {cause}"
+        super().__init__(message)
+
+
+def _future_failed(future: Future) -> bool:
+    """True if a completed future was cancelled or finished with an error."""
+    if future.cancelled():
+        return True
+    if not future.done():
+        return False
+    try:
+        return future.exception() is not None
+    except BaseException:  # pragma: no cover - defensive around CancelledError
+        return True
+
+
 @dataclass
 class Entry:
     """One coalesced block read owned by the engine."""
 
     index: int
     future: Future
-    kind: str  # "prefetch" or "demand"
+    kind: str  # "prefetch", "demand" (first read), or "retry" (after failure)
     generation: int
     stale: bool = False
     was_ready_at_abandon: bool = False
@@ -79,8 +135,10 @@ class PrefetchEngine:
         )
 
         self._lock = threading.RLock()
-        # Serializes consume/seek/reset so the sequential verifier's
-        # pointer transitions are well-defined under concurrent HTTP calls.
+        # Mutually serializes seek/reset (the pointer-reconciliation
+        # operations).  ``next_block`` is deliberately not serialized here:
+        # its read wait must stay shareable across concurrent callers, and
+        # the pointer transition is linearized under ``_lock`` instead.
         self._op_lock = threading.Lock()
 
         self._pointer = 0
@@ -94,6 +152,21 @@ class PrefetchEngine:
         self.dropped_ready = 0
         self.consumed_blocks = 0
         self.max_prefetch_occupancy = 0
+
+        # Number of backend read attempts that ended in failure (one per
+        # exceptional Entry future, i.e. one per actual disk read attempt).
+        self.read_failures = 0
+        # Structured info about the most recent failure surfaced to a
+        # ``next_block`` caller (None after reset / successful reads... it
+        # is kept as the last failure for observability).
+        self.last_read_error: Optional[Dict[str, Any]] = None
+        # Blocks whose most recent current-block read failed and whose
+        # entry was removed; the next read for them is labelled "retry".
+        self._retry_markers: Set[int] = set()
+        # Gauge of ``next_block`` callers currently blocked on a read
+        # future.  Lets tests/demos wait until a whole concurrent batch
+        # has coalesced onto one in-flight read before releasing a hold.
+        self._next_waiters = 0
 
     # ------------------------------------------------------------------
     # lifecycle
@@ -146,14 +219,22 @@ class PrefetchEngine:
         return started
 
     def _on_read_done(self, entry: Entry) -> None:
-        """Completion callback: account for abandoned (out-of-range) reads."""
+        """Completion callback: count failures and account for abandoned reads."""
         with self._lock:
             if entry.generation != self._generation:
                 return  # belongs to a reset epoch; result is irrelevant
+            failed = _future_failed(entry.future)
             if not entry.stale:
-                return  # active entry; its future carries the result
+                # Active entry; its future carries the result/error that
+                # ``next_block`` waits on.  Count the failed read attempt
+                # exactly once (this callback fires once per Entry).
+                if failed:
+                    self.read_failures += 1
+                return
             # Abandoned by a seek (or reset cleared us before marking).
-            if not entry.was_ready_at_abandon and not entry.future.cancelled():
+            if failed:
+                self.read_failures += 1
+            elif not entry.was_ready_at_abandon and not entry.future.cancelled():
                 exc = entry.future.exception()
                 if exc is None:
                     self.late_discarded += 1
@@ -162,33 +243,117 @@ class PrefetchEngine:
             except ValueError:
                 pass
 
+    def _on_current_read_failed(
+        self, index: int, entry: Entry, exc: BaseException
+    ) -> None:
+        """Clean up after a ``next_block`` wait on a failed current read.
+
+        Every waiter on the same coalesced future calls this; the table
+        update is idempotent.  Only the entry that is still the active
+        entry for the unchanged pointer is removed -- a concurrent seek
+        or reset may already have invalidated it, in which case the
+        caller still receives :class:`BlockReadError` for the block it
+        asked for but no state is touched here.
+        """
+        with self._lock:
+            if (
+                entry.generation == self._generation
+                and self._pointer == index
+                and self._entries.get(index) is entry
+            ):
+                self._entries.pop(index, None)
+                self._retry_markers.add(index)
+                self.last_read_error = {
+                    "block": index,
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "ts": round(time.time(), 3),
+                }
+
     # ------------------------------------------------------------------
     # public operations
     # ------------------------------------------------------------------
 
     def next_block(self) -> Dict[str, Any]:
-        """Consume one 4 KiB block at the pointer and advance it."""
-        with self._op_lock:
+        """Consume one 4 KiB block at the pointer and advance it.
+
+        Concurrency / retry model
+        -------------------------
+        Each iteration looks up the entry covering the current pointer and
+        waits on its future **outside** the state lock.  Reads are merged
+        per block, so concurrent calls arriving while a (re)read is in
+        flight share that one disk read.
+
+        On success the caller atomically claims the pointer transition:
+        only the call whose pointer still matches the entry consumes the
+        block and advances; sibling waiters on the same shared read loop
+        and take the next block.  Hence a concurrent batch advances in
+        pointer order and every block is delivered exactly once.
+
+        On failure :class:`BlockReadError` is raised for the requested
+        block, the pointer stays put and the failed entry is removed;
+        all waiters of the same failed read report the same block error.
+        No retry is started automatically: the next caller gets a fresh
+        read attempt (labelled ``retry`` in the read log).
+        """
+        while True:
             with self._lock:
                 pointer_before = self._pointer
                 if pointer_before >= self.backend.block_count:
                     raise ImageEOFError(pointer_before, self.backend.block_count)
 
                 entry = self._entries.get(pointer_before)
-                if entry is None or entry.stale:
-                    # No covering prefetch: demand read (does not use a slot).
-                    entry = self._start_locked(pointer_before, "demand")
-                    origin = "demand"
-                else:
+                if (
+                    entry is not None
+                    and not entry.stale
+                    and not _future_failed(entry.future)
+                ):
+                    # Covered by a ready/in-flight read: a prefetch entry,
+                    # or a demand/retry read another caller started and the
+                    # rest of this batch is coalescing onto.
                     origin = entry.kind
-
-                already_done = entry.future.done()
+                    already_done = entry.future.done()
+                else:
+                    # No usable entry for the current block.  A completed
+                    # failed entry (background prefetch error that reached
+                    # the pointer) or a retry marker means this fresh read
+                    # is the explicit retry of a failed block.
+                    failed_entry = entry is not None and _future_failed(
+                        entry.future
+                    )
+                    retrying = failed_entry or pointer_before in self._retry_markers
+                    kind = "retry" if retrying else "demand"
+                    self._retry_markers.discard(pointer_before)
+                    entry = self._start_locked(pointer_before, kind)
+                    origin = kind
+                    already_done = False
 
             # Wait outside the state lock so completion callbacks and other
-            # state operations can proceed.
-            data = entry.future.result()
+            # state operations can proceed.  Every concurrent caller that
+            # found the same entry blocks here on the same future.
+            with self._lock:
+                self._next_waiters += 1
+            try:
+                data = entry.future.result()
+            except Exception as exc:  # short read / OSError / device fault ...
+                self._on_current_read_failed(pointer_before, entry, exc)
+                raise BlockReadError(pointer_before, exc) from exc
+            finally:
+                with self._lock:
+                    self._next_waiters -= 1
 
             with self._lock:
+                # Linearization point for the pointer transition.  If a
+                # sibling waiter on the shared read already consumed this
+                # block, or a seek/reset moved the pointer / generation,
+                # re-evaluate against the new state instead of consuming
+                # the same block twice.
+                if (
+                    entry.generation != self._generation
+                    or self._pointer != pointer_before
+                ):
+                    continue
+
                 current = self._entries.get(pointer_before)
                 if current is entry:
                     self._entries.pop(pointer_before, None)
@@ -200,6 +365,11 @@ class PrefetchEngine:
                         "prefetch-ready" if already_done else "prefetch-inflight"
                     )
                     reused = True
+                elif origin == "retry":
+                    # Fresh read issued after a failure (possibly shared by
+                    # a whole concurrent batch); it is not a prefetch reuse.
+                    served_from = "retry"
+                    reused = False
                 else:
                     served_from = "demand"
                     reused = False
@@ -207,16 +377,16 @@ class PrefetchEngine:
                 started = self._schedule_locked()
                 snapshot = self._snapshot_locked()
 
-        return {
-            "index": pointer_before,
-            "data": data,
-            "served_from": served_from,
-            "reused_prefetch": reused,
-            "pointer_before": pointer_before,
-            "pointer_after": self._pointer,
-            "schedule_started": started,
-            "status": snapshot,
-        }
+            return {
+                "index": pointer_before,
+                "data": data,
+                "served_from": served_from,
+                "reused_prefetch": reused,
+                "pointer_before": pointer_before,
+                "pointer_after": self._pointer,
+                "schedule_started": started,
+                "status": snapshot,
+            }
 
     def seek(self, block: int) -> Dict[str, Any]:
         """Move the read pointer to ``block`` and reconcile prefetches."""
@@ -281,6 +451,9 @@ class PrefetchEngine:
                 self.dropped_ready = 0
                 self.consumed_blocks = 0
                 self.max_prefetch_occupancy = 0
+                self.read_failures = 0
+                self.last_read_error = None
+                self._retry_markers.clear()
         reset_counts = getattr(self.backend, "reset_counts", None)
         if callable(reset_counts):
             reset_counts()
@@ -328,7 +501,7 @@ class PrefetchEngine:
         failed: List[int] = []
         for e in sorted(prefetch_entries, key=lambda x: x.index):
             if e.future.done():
-                if e.future.exception() is not None or e.future.cancelled():
+                if _future_failed(e.future):
                     failed.append(e.index)
                 else:
                     ready.append(e.index)
@@ -336,9 +509,24 @@ class PrefetchEngine:
                 in_flight.append(e.index)
 
         active_blocks = sorted(e.index for e in prefetch_entries)
+        active_reads = [
+            {
+                "block": e.index,
+                "kind": e.kind,
+                "state": (
+                    "failed"
+                    if _future_failed(e.future)
+                    else "ready"
+                    if e.future.done()
+                    else "in_flight"
+                ),
+            }
+            for e in sorted(self._entries.values(), key=lambda x: x.index)
+        ]
         return {
             "generation": self._generation,
             "pointer": self._pointer,
+            "next_waiters": self._next_waiters,
             "block_count": self.backend.block_count,
             "block_size": self.block_size,
             "eof": self._pointer >= self.backend.block_count,
@@ -352,9 +540,14 @@ class PrefetchEngine:
                 "max_occupancy_observed": self.max_prefetch_occupancy,
                 "capacity": self.window,
             },
+            "active_reads": active_reads,
+            "last_read_error": dict(self.last_read_error)
+            if self.last_read_error
+            else None,
             "counters": {
                 "consumed_blocks": self.consumed_blocks,
                 "disk_reads": self.backend.read_count(),
+                "read_failures": self.read_failures,
                 "late_discarded_results": self.late_discarded,
                 "dropped_ready_blocks": self.dropped_ready,
             },
